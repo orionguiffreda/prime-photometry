@@ -36,6 +36,7 @@ def sex1(imageName, det_cut, weightName=None, magtype='PSF'):
 	if magtype == 'PSF':
 		# configFile = photometry.gen_config_file_name('sex_aggr.config') 	#'sex2.config'
 
+		# configFile = photometry.gen_config_file_name('sex2_aggr.config')
 		configFile = photometry.gen_config_file_name('sex2_aggr.config')
 		
 		paramName = photometry.gen_config_file_name('tempsource.param')

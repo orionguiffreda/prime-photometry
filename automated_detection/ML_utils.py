@@ -27,6 +27,10 @@ import sfft_util
 import photometrus_utils as util
 from photometrus.astrom.astrom_img_sub import multi_epoch_astrom
 
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+
 
 def augment_image(images, labels):
 	"""
@@ -198,7 +202,6 @@ def add_analysis_fields(triplet_df):
 		return nan
 	
 	for i, row in triplet_df.iterrows():
-	# for ra, dec, fits_diff in zip(triplet_df['ra'], triplet_df['declination'], triplet_df['sfft_diff']):
 		nan = nan_test(row['sfft_diff'])
 		if nan:
 			print("no sfft diff path?")
@@ -224,7 +227,7 @@ def add_analysis_fields(triplet_df):
    #		  util.make_cutout(row['sfft_diff'], row["RA"], row["DEC"], png=True, display_file=True)
 			
 	triplet_df['psf_minus_aper'] = triplet_df['psfMag'] - triplet_df['aperMag']
-	triplet_df = triplet_df[triplet_df['sfft_diff']].isnan()
+	# triplet_df = triplet_df[triplet_df['sfft_diff']].isnan()
 	
 	return triplet_df
 
@@ -308,7 +311,8 @@ def ML_prep(triplets):
 	Add relevant analysis fields and enforce detection in real examples
 	"""
 	bogus_df = triplets[triplets["bogus"]==1].copy()
-	real_df = real_df[real_df['distance'] < 4]# pd.read_csv("data_results/triplets_diff_detected.csv")
+	real_df = triplets[triplets["bogus"]==0].copy()
+	# real_df = real_df[real_df['distance'] < 4]# pd.read_csv("data_results/triplets_diff_detected.csv")
 	print("bogus triplets, real triplets:",len(bogus_df), len(real_df))
 	
 	triplets = pd.concat([real_df, bogus_df])
@@ -316,6 +320,199 @@ def ML_prep(triplets):
 
 	return triplet_df
 
+
+
+
+
+def read_in_images(triplet_df):	
+	triplet_images = []
+	triplet_labels = []
+	for row in triplet_df.itertuples():
+		print(row.sfft_diff)
+		try:
+			triplet = cutout([row.coadd_path, ast.literal_eval(row.ref_coadd_path)[0], row.sfft_diff], row.ra, row.declination, row.full_name)
+			triplet_images.append(np.nan_to_num(triplet))
+			triplet_labels.append(row.bogus)
+		except OSError:
+			print("malformed diff?")
+		# print(triplet)
+		print("read in data for", row.full_name)
+		
+	return triplet_images, triplet_labels
+
+
+
+
+def prep_batch(image_list, label_list, px=63):
+	tensor_batch = torch.tensor(np.stack(image_list)).float()
+
+	# Per-image normalization
+	norms = torch.linalg.matrix_norm(tensor_batch, ord='fro', keepdim=True)
+	tensor_batch /= norms
+	print("Average L2 Norm:", np.average(torch.flatten(norms)))
+
+	tensor_batch = pad_image(tensor_batch, px=px)
+	labels = torch.tensor(label_list, dtype=torch.long)
+	return tensor_batch, labels
+
+	
+def prep_data(triplet_images, y):
+	_batch_size = 64
+	print(np.shape(triplet_images))
+	images = triplet_images
+	
+	# Split raw data first
+	n = len(images)
+	indices = np.arange(n)
+	rng = np.random.default_rng(42)
+	rng.shuffle(indices)
+	
+	n_train = int(0.8 * n)
+	# n_val = int(0.1 * n)
+	
+	train_idx = indices[:n_train]
+	# val_idx = indices[n_train:n_train + n_val]
+	test_idx = indices[n_train:] # + n_val:]
+	
+	train_images, train_labels = [images[i] for i in train_idx], [y[i] for i in train_idx]
+	val_images = [] # val_images,   val_labels   = [images[i] for i in val_idx],   [y[i] for i in val_idx]
+	test_images,  test_labels  = [images[i] for i in test_idx],  [y[i] for i in test_idx]
+	
+	
+	print("# Train, Val, Test (raw):", len(train_images), len(val_images), len(test_images))
+	
+	# --- 2. Augment ONLY the training set ---
+	aug_train_images, aug_train_labels = augment_image(train_images, train_labels)  # 16x bulk-up
+	
+	train_tensor, train_labels_t = prep_batch(aug_train_images, aug_train_labels)
+	# val_tensor,   val_labels_t   = prep_batch(val_images, val_labels)	 # no augmentation
+	test_tensor,  test_labels_t  = prep_batch(test_images, test_labels)   # no augmentation
+	
+	print("Train shape:", train_tensor.shape)
+	# print("Val shape:", val_tensor.shape)
+	print("Test shape:", test_tensor.shape)
+	
+	# --- 3. Build datasets/loaders ---
+	train_data = TensorDataset(train_tensor, train_labels_t)
+	val_data   = [] #TensorDataset(val_tensor, val_labels_t)
+	test_data  = TensorDataset(test_tensor, test_labels_t)
+	
+	train_loader = DataLoader(train_data, batch_size=_batch_size, shuffle=True)
+	# val_loader   = DataLoader(val_data, batch_size=len(val_data), shuffle=False)
+	test_loader  = DataLoader(test_data, batch_size=len(test_data), shuffle=False)
+	
+	print("# Train, Val, Test (final):", len(train_data), len(val_data), len(test_data))
+	return train_loader, test_loader
+
+
+class Net(nn.Module):
+	def __init__(self):
+		super().__init__()
+		self.kernel = 3
+		self.padding = 1
+
+		self.conv1 = nn.Conv2d(3, 12, self.kernel, padding=self.padding)
+		self.bn1 = nn.BatchNorm2d(12)
+		self.pool = nn.MaxPool2d(4, 4)
+
+		self.conv2 = nn.Conv2d(12, 4, self.kernel, padding=self.padding)
+		self.bn2 = nn.BatchNorm2d(4)
+
+		self.fc1 = nn.Linear(4 * 3 * 3, 128)
+		self.fc2 = nn.Linear(128, 64)
+		self.fc3 = nn.Linear(64, 2)
+
+		self.dropout_conv = nn.Dropout(p=0.25)
+		self.dropout_fc = nn.Dropout(p=0.5)
+
+	def forward(self, x):
+		x = self.pool(F.relu(self.bn1(self.conv1(x))))
+		x = self.dropout_conv(x)
+		x = self.pool(F.relu(self.bn2(self.conv2(x))))
+		x = self.dropout_conv(x)
+		x = torch.flatten(x, 1)
+		x = F.relu(self.fc1(x))
+		x = self.dropout_fc(x)
+		x = F.relu(self.fc2(x))
+		x = self.dropout_fc(x)
+		x = self.fc3(x)
+		return x
+
+
+
+def train(_net, _train_loader, _optimizer, _scheduler=None, min_lr=5e-10, epochs=20):
+	_net.train()
+	criterion=nn.CrossEntropyLoss() # Binary Cross Entropy Loss with Sigmoid
+
+	for epoch in range(epochs):  # loop over the dataset multiple times
+		running_loss = 0.0
+		total_samples = 0
+
+		for i, (inputs, _labels) in enumerate(_train_loader):  # for batch in data
+			_optimizer.zero_grad()
+
+			outputs = _net(inputs)
+			loss = criterion(outputs, _labels)
+			loss.backward()
+			_optimizer.step()
+
+			current_lr = _optimizer.param_groups[0]['lr']
+			if _scheduler and current_lr > min_lr:
+				_scheduler.step()
+
+			# Calculate loss
+			batch_size = inputs.size(0)
+			running_loss += loss.item() * batch_size
+			total_samples += batch_size
+
+			if i % 2000 == 1999:
+				print(f'[{epoch + 1}, {i + 1:5d}] avg batch loss: {loss.item():.3f}')
+
+		epoch_loss = running_loss / total_samples
+		if epoch % 10 == 9:
+			print(f'Epoch {epoch+1} - CE Train Loss: {epoch_loss:.4f}')
+
+			
+
+
+def test(_net, test_loader, max_examples_per_category=3):
+	_net.eval()
+	criterion = nn.CrossEntropyLoss()
+	all_preds = []
+	all_labels = []
+	all_images = []
+	total_loss = 0.0
+	n_batches = 0
+
+	with torch.no_grad():
+		for inputs, _labels in test_loader:
+			outputs = _net(inputs)
+			loss = criterion(outputs, _labels)
+			total_loss += loss.item()
+			n_batches += 1
+			preds = torch.argmax(outputs, dim=1)
+			all_preds.extend(preds.cpu().numpy())
+			all_labels.extend(_labels.cpu().numpy())
+			all_images.extend(inputs.cpu())
+
+	# Report accuracies 
+	avg_loss = total_loss / n_batches
+	print(f'CE Test loss: {avg_loss:.3f}')
+	print("Accuracy:", accuracy_score(all_labels, all_preds))
+	print("Classification Report:\n", classification_report(all_labels, all_preds))
+
+	cm = confusion_matrix(all_labels, all_preds)
+	tn, fp, fn, tp = cm.ravel()
+	print(f"tn={tn}, fp={fp}, fn={fn}, tp={tp}")
+
+	# Display confusion matrix
+	disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=["Real", "Bogus"])
+	fig, ax = plt.subplots(figsize=(8, 8))
+	disp.plot(ax=ax, cmap='Blues', xticks_rotation=45)
+	plt.tight_layout()
+	plt.show()
+
+	# display_confusion_images(all_preds, all_labels, all_images)
 
 
 

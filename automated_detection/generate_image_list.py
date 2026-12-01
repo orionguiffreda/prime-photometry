@@ -60,7 +60,7 @@ def get_ecsv(directory):
 	elif has_ecsv:
 		ecsv = ecsv_files[0] # select first one
 	else:
-		print("non detection (no ecsv):")
+		print("non detection (no ecsv)")
 		return ""
 	
 	return ecsv
@@ -88,7 +88,7 @@ def fix_dates(df):
 	return df
 
 
-def fetch_prime_data(transient_file = "~/PycharmProjects/prime-photometry-fiona/tns_objects_4_13.csv"):
+def fetch_prime_data(transient_file = "~/PycharmProjects/prime-photometry-fiona/automated_detection/data_results/tns_8_20.csv"):
 	"""
 	Search through processed data (starting with transient ids in TNS) and make a dataframe of all matching observations
 	"""
@@ -459,7 +459,7 @@ def make_triplet_df(candidates, obs_df, folders):
 
 	triplets_subset = constrain_dt(triplets) 
 	triplets = add_fields(triplets)
-	triplets.to_csv("data_results/triplets.csv", index=False)
+	triplets.to_csv("data_results/triplets_final.csv", index=False)
 	
 	triplet = len(triplets)
 	sci = len(scis)
